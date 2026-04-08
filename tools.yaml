@@ -1,0 +1,234 @@
+sources:
+  siteops_db:
+    kind: cloud-sql-postgres
+    project: adk-mcp-491607
+    region: us-central1
+    instance: siteops-db
+    database: siteops
+    user: postgres
+    password: site2026
+
+tools:
+  log_punch_item:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Log a new punch list item / snagging item on site. Use when user says log, add, record a defect or snag."
+    parameters:
+      - name: block
+        type: string
+        description: "Block reference e.g. Block A, Block B"
+      - name: trade
+        type: string
+        description: "Trade responsible e.g. Electrical, Plumbing, Civil, Plastering, Flooring, Fire Safety, Finishing, Waterproofing"
+      - name: description
+        type: string
+        description: "Description of the defect or snagging item"
+      - name: priority
+        type: string
+        description: "Priority level: low, medium, high, critical"
+      - name: assigned_to
+        type: string
+        description: "Name of person assigned to fix this item"
+    statement: |
+      INSERT INTO punch_items (block, trade, description, priority, status, assigned_to, logged_date)
+      VALUES (@block, @trade, @description, @priority, 'open', @assigned_to, CURRENT_DATE)
+      RETURNING id, block, trade, description, priority, status, assigned_to, logged_date;
+
+  get_open_punch_items:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get all open punch list items. Optionally filter by block."
+    parameters:
+      - name: block
+        type: string
+        description: "Block reference to filter by e.g. Block A. Use 'all' to get all blocks."
+    statement: |
+      SELECT id, block, trade, description, priority, status, assigned_to, logged_date
+      FROM punch_items
+      WHERE status = 'open'
+      AND (@block = 'all' OR block = @block)
+      ORDER BY
+        CASE priority
+          WHEN 'critical' THEN 1
+          WHEN 'high' THEN 2
+          WHEN 'medium' THEN 3
+          WHEN 'low' THEN 4
+        END,
+        logged_date ASC;
+
+  get_unassigned_critical_items:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get all open punch items that are critical or high priority and have no one assigned. These need immediate escalation."
+    statement: |
+      SELECT id, block, trade, description, priority, logged_date,
+        CURRENT_DATE - logged_date AS days_open
+      FROM punch_items
+      WHERE status = 'open'
+      AND assigned_to IS NULL
+      AND priority IN ('critical', 'high')
+      ORDER BY priority, logged_date ASC;
+
+  close_punch_item:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Mark a punch list item as closed/completed."
+    parameters:
+      - name: item_id
+        type: integer
+        description: "The ID of the punch item to close"
+    statement: |
+      UPDATE punch_items
+      SET status = 'closed', closed_date = CURRENT_DATE
+      WHERE id = @item_id
+      RETURNING id, block, trade, description, status, closed_date;
+
+  schedule_inspection:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Schedule a new inspection on site."
+    parameters:
+      - name: block
+        type: string
+        description: "Block reference e.g. Block A"
+      - name: inspection_type
+        type: string
+        description: "Type of inspection e.g. Structural, Fire Safety, Electrical, Plumbing, Waterproofing"
+      - name: scheduled_date
+        type: string
+        description: "Date of inspection in YYYY-MM-DD format"
+      - name: inspector
+        type: string
+        description: "Name of inspector assigned"
+    statement: |
+      INSERT INTO inspections (block, inspection_type, scheduled_date, status, inspector)
+      VALUES (@block, @inspection_type, @scheduled_date::DATE, 'scheduled', @inspector)
+      RETURNING id, block, inspection_type, scheduled_date, status, inspector;
+
+  get_overdue_inspections:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get all inspections that are overdue — scheduled date has passed and status is still scheduled."
+    statement: |
+      SELECT id, block, inspection_type, scheduled_date, inspector,
+        CURRENT_DATE - scheduled_date AS days_overdue
+      FROM inspections
+      WHERE status = 'scheduled'
+      AND scheduled_date < CURRENT_DATE
+      ORDER BY days_overdue DESC;
+
+  get_upcoming_inspections:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get all inspections scheduled in the next 7 days."
+    statement: |
+      SELECT id, block, inspection_type, scheduled_date, inspector, status
+      FROM inspections
+      WHERE scheduled_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '7 days'
+      ORDER BY scheduled_date ASC;
+
+  log_site_entry:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Log a site observation, incident, delay, safety issue or progress update."
+    parameters:
+      - name: category
+        type: string
+        description: "Category: Safety, Delay, Progress, Material, Incident"
+      - name: description
+        type: string
+        description: "Detailed description of what happened"
+      - name: block_reference
+        type: string
+        description: "Block reference e.g. Block A, All Blocks"
+      - name: logged_by
+        type: string
+        description: "Name of person logging this entry"
+    statement: |
+      INSERT INTO site_logs (log_date, category, description, block_reference, logged_by)
+      VALUES (CURRENT_DATE, @category, @description, @block_reference, @logged_by)
+      RETURNING id, log_date, category, description, block_reference, logged_by;
+
+  get_todays_site_logs:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get all site log entries from today."
+    statement: |
+      SELECT id, log_date, category, description, block_reference, logged_by
+      FROM site_logs
+      WHERE log_date = CURRENT_DATE
+      ORDER BY id DESC;
+
+  get_site_logs_by_block:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get recent site log entries for a specific block."
+    parameters:
+      - name: block_reference
+        type: string
+        description: "Block reference e.g. Block A"
+    statement: |
+      SELECT id, log_date, category, description, block_reference, logged_by
+      FROM site_logs
+      WHERE block_reference = @block_reference
+      OR block_reference = 'All Blocks'
+      ORDER BY log_date DESC
+      LIMIT 10;
+
+  get_full_site_status:
+    kind: postgres-sql
+    source: siteops_db
+    description: "Get a complete site status summary — open punch items count by block and priority, overdue inspections count, and today's log entries. Use for end of day reports and risk summaries."
+    statement: |
+      SELECT
+        'punch_summary' AS report_type,
+        block,
+        priority,
+        COUNT(*) AS count,
+        NULL AS detail
+      FROM punch_items
+      WHERE status = 'open'
+      GROUP BY block, priority
+
+      UNION ALL
+
+      SELECT
+        'overdue_inspection' AS report_type,
+        block,
+        inspection_type AS priority,
+        CURRENT_DATE - scheduled_date AS count,
+        COALESCE(inspector, 'UNASSIGNED') AS detail
+      FROM inspections
+      WHERE status = 'scheduled'
+      AND scheduled_date < CURRENT_DATE
+
+      UNION ALL
+
+      SELECT
+        'todays_log' AS report_type,
+        block_reference AS block,
+        category AS priority,
+        1 AS count,
+        description AS detail
+      FROM site_logs
+      WHERE log_date = CURRENT_DATE
+
+      ORDER BY report_type, block;
+
+toolsets:
+  intake_toolset:
+    - log_punch_item
+    - schedule_inspection
+    - log_site_entry
+
+  risk_toolset:
+    - get_open_punch_items
+    - get_unassigned_critical_items
+    - get_overdue_inspections
+    - get_upcoming_inspections
+
+  audit_toolset:
+    - get_todays_site_logs
+    - get_site_logs_by_block
+    - get_full_site_status
+    - get_open_punch_items
